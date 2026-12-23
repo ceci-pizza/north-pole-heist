@@ -1,3 +1,4 @@
+
 const express = require("express");
 const http = require("http");
 const { Server } = require("socket.io");
@@ -7,10 +8,12 @@ const path = require("path");
 const app = express();
 const server = http.createServer(app);
 const io = new Server(server);
+
 app.use(express.static(path.join(__dirname, "public")));
 app.get("/health", (_, res) => res.json({ ok: true }));
 
 const rooms = new Map();
+
 const scenarios = [
   {
     title: "The Midnight Vault",
@@ -61,117 +64,398 @@ const scenarios = [
 
 const code = () => crypto.randomBytes(3).toString("hex").toUpperCase();
 const id = () => crypto.randomUUID();
+
+// Safely send an acknowledgement to the client.
+function reply(callback, data) {
+  if (typeof callback === "function") {
+    callback(data);
+  }
+}
+
 function publicState(room) {
   return {
-    code: room.code, hostId: room.hostId, phase: room.phase,
-    players: [...room.players.values()].map(p => ({ id:p.id, name:p.name, connected:p.connected, voted:!!room.votes[p.id] })),
-    scenario: room.scenario ? { title:room.scenario.title, intro:room.scenario.intro, clues:room.scenario.clues, questions:room.scenario.questions } : null,
-    clueIndex: room.clueIndex, votesCast: Object.keys(room.votes).length,
-    totalPlayers: room.players.size, result: room.result || null
+    code: room.code,
+    hostId: room.hostId,
+    phase: room.phase,
+    players: [...room.players.values()].map(p => ({
+      id: p.id,
+      name: p.name,
+      connected: p.connected,
+      voted: !!room.votes[p.id]
+    })),
+    scenario: room.scenario
+      ? {
+          title: room.scenario.title,
+          intro: room.scenario.intro,
+          clues: room.scenario.clues,
+          questions: room.scenario.questions
+        }
+      : null,
+    clueIndex: room.clueIndex,
+    votesCast: Object.keys(room.votes).length,
+    totalPlayers: room.players.size,
+    result: room.result || null
   };
 }
-function emitRoom(room) { io.to(room.code).emit("state", publicState(room)); }
+
+function emitRoom(room) {
+  io.to(room.code).emit("state", publicState(room));
+}
+
 function privateRole(room, player) {
   if (!player || !room.roles || !room.roles[player.id]) return;
   player.socket?.emit("role", room.roles[player.id]);
 }
-function cleanName(n) { return String(n || "").trim().slice(0, 22); }
+
+function cleanName(n) {
+  return String(n || "").trim().slice(0, 22);
+}
 
 io.on("connection", socket => {
-  socket.on("create", ({name}, cb) => {
+
+  // CREATE ROOM
+  socket.on("create", ({ name }, cb) => {
     name = cleanName(name);
-    if (!name) return cb?.({error:"Enter your name first."});
-    let c = code(); while (rooms.has(c)) c = code();
-    const player = {id:id(), name, connected:true, socket};
-    const room = {code:c, hostId:player.id, players:new Map([[player.id,player]]), phase:"lobby", scenario:null, roles:null, clueIndex:-1, votes:{}, result:null};
-    rooms.set(c, room); socket.join(c); socket.data.room=c; socket.data.player=player.id;
-    cb?.({ok:true, code:c, playerId:player.id}); emitRoom(room);
+
+    if (!name) {
+      return reply(cb, { error: "Enter your name first." });
+    }
+
+    let c = code();
+    while (rooms.has(c)) c = code();
+
+    const player = {
+      id: id(),
+      name,
+      connected: true,
+      socket
+    };
+
+    const room = {
+      code: c,
+      hostId: player.id,
+      players: new Map([[player.id, player]]),
+      phase: "lobby",
+      scenario: null,
+      roles: null,
+      clueIndex: -1,
+      votes: {},
+      result: null
+    };
+
+    rooms.set(c, room);
+
+    socket.join(c);
+    socket.data.room = c;
+    socket.data.player = player.id;
+
+    reply(cb, {
+      ok: true,
+      code: c,
+      playerId: player.id
+    });
+
+    emitRoom(room);
   });
 
-  socket.on("join", ({code:c, name, playerId}, cb) => {
-    c = String(c || "").trim().toUpperCase(); name = cleanName(name);
+  // JOIN ROOM
+  socket.on("join", ({ code: c, name, playerId }, cb) => {
+    c = String(c || "").trim().toUpperCase();
+    name = cleanName(name);
+
     const room = rooms.get(c);
-    if (!room) return cb?.({error:"Room not found. Check the code."});
-    if (!name) return cb?.({error:"Enter your name first."});
+
+    if (!room) {
+      return reply(cb, { error: "Room not found. Check the code." });
+    }
+
+    if (!name) {
+      return reply(cb, { error: "Enter your name first." });
+    }
+
     let player = playerId && room.players.get(playerId);
+
     if (!player) {
-      if (room.phase !== "lobby") return cb?.({error:"This game has already started. You can't join mid-game."});
-      if (room.players.size >= 10) return cb?.({error:"This room is full (10 players)."});
-      if ([...room.players.values()].some(p => p.name.toLowerCase()===name.toLowerCase())) return cb?.({error:"That name is already in this room."});
-      player = {id:id(), name, connected:true, socket};
+      if (room.phase !== "lobby") {
+        return reply(cb, {
+          error: "This game has already started. You can't join mid-game."
+        });
+      }
+
+      if (room.players.size >= 10) {
+        return reply(cb, {
+          error: "This room is full (10 players)."
+        });
+      }
+
+      if ([...room.players.values()].some(
+        p => p.name.toLowerCase() === name.toLowerCase()
+      )) {
+        return reply(cb, {
+          error: "That name is already in this room."
+        });
+      }
+
+      player = {
+        id: id(),
+        name,
+        connected: true,
+        socket
+      };
+
       room.players.set(player.id, player);
-    } else { player.name=name; player.connected=true; player.socket=socket; }
-    socket.join(c); socket.data.room=c; socket.data.player=player.id;
-    cb?.({ok:true, code:c, playerId:player.id});
-    if (room.roles) privateRole(room, player);
+
+    } else {
+      player.name = name;
+      player.connected = true;
+      player.socket = socket;
+    }
+
+    socket.join(c);
+    socket.data.room = c;
+    socket.data.player = player.id;
+
+    reply(cb, {
+      ok: true,
+      code: c,
+      playerId: player.id
+    });
+
+    if (room.roles) {
+      privateRole(room, player);
+    }
+
     emitRoom(room);
   });
 
-  socket.on("start", cb => {
-    const room=rooms.get(socket.data.room), pid=socket.data.player;
+  // START GAME
+  // IMPORTANT: The first argument is the data object.
+  // The second argument is the callback.
+  socket.on("start", (_data, cb) => {
+    const room = rooms.get(socket.data.room);
+    const pid = socket.data.player;
+
     if (!room || room.hostId !== pid) {
-  const error = { error: "Only the host can start the game." };
-  if (typeof cb === "function") cb(error);
-  else console.error("Start game rejected:", error, { roomExists: !!room, hostId: room?.hostId, pid });
-  return;
-}
-    if (room.players.size<3) return cb?.({error:"You need at least 3 players."});
-    if (room.phase!=="lobby") return cb?.({error:"The game has already started."});
-    room.scenario=scenarios[Math.floor(Math.random()*scenarios.length)];
-    room.phase="briefing"; room.clueIndex=-1; room.votes={}; room.result=null;
-    const ids=[...room.players.keys()], thief=ids[Math.floor(Math.random()*ids.length)];
-    room.roles={};
-    for (const x of ids) room.roles[x]= x===thief
-      ? {type:"THIEF",description:"You stole the North Pole's treasure. Blend in, lie convincingly, and avoid the final vote.",mission:room.scenario.thiefAlibi}
-      : {type:"INVESTIGATOR",description:"You are on Santa's investigation team. Work together to identify the thief.",mission:"Pay attention to contradictions. Ask specific questions and compare everyone's stories."};
-    room.thiefId=thief;
-    for (const p of room.players.values()) privateRole(room,p);
-    emitRoom(room); cb?.({ok:true});
-  });
+      return reply(cb, {
+        error: "Only the host can start the game."
+      });
+    }
 
-  socket.on("next", cb => {
-    const room=rooms.get(socket.data.room), pid=socket.data.player;
-    if (!room || room.hostId!==pid) return cb?.({error:"Only the host can advance the game."});
-    if (room.phase==="briefing") { room.phase="investigation"; room.clueIndex=0; }
-    else if (room.phase==="investigation" && room.clueIndex<2) room.clueIndex++;
-    else if (room.phase==="investigation" && room.clueIndex===2) room.phase="interrogation";
-    else if (room.phase==="interrogation") room.phase="voting";
-    else return cb?.({error:"You can't advance right now."});
-    emitRoom(room); cb?.({ok:true});
-  });
+    if (room.players.size < 3) {
+      return reply(cb, {
+        error: "You need at least 3 players."
+      });
+    }
 
-  socket.on("vote", ({target}, cb) => {
-    const room=rooms.get(socket.data.room), pid=socket.data.player;
-    if (!room || room.phase!=="voting") return cb?.({error:"Voting isn't open."});
-    if (!room.players.has(target) || target===pid) return cb?.({error:"Choose another player."});
-    room.votes[pid]=target;
-    emitRoom(room); cb?.({ok:true});
-  });
+    if (room.phase !== "lobby") {
+      return reply(cb, {
+        error: "The game has already started."
+      });
+    }
 
-  socket.on("reveal", cb => {
-    const room=rooms.get(socket.data.room), pid=socket.data.player;
-    if (!room || room.hostId!==pid || room.phase!=="voting") return cb?.({error:"Only the host can reveal the verdict."});
-    const counts={}; for (const target of Object.values(room.votes)) counts[target]=(counts[target]||0)+1;
-    const max=Math.max(0,...Object.values(counts));
-    const winners=Object.keys(counts).filter(k=>counts[k]===max);
-    room.result={thiefId:room.thiefId, thiefName:room.players.get(room.thiefId)?.name || "Unknown", counts, caught:winners.length===1&&winners[0]===room.thiefId, tie:winners.length>1};
-    room.phase="results"; emitRoom(room); cb?.({ok:true});
-  });
+    room.scenario =
+      scenarios[Math.floor(Math.random() * scenarios.length)];
 
-  socket.on("reset", cb => {
-    const room=rooms.get(socket.data.room), pid=socket.data.player;
-    if (!room || room.hostId!==pid) return cb?.({error:"Only the host can start another round."});
-    room.phase="lobby"; room.scenario=null; room.roles=null; room.clueIndex=-1; room.votes={}; room.result=null; room.thiefId=null;
-    emitRoom(room); cb?.({ok:true});
-  });
+    room.phase = "briefing";
+    room.clueIndex = -1;
+    room.votes = {};
+    room.result = null;
 
-  socket.on("disconnect", () => {
-    const room=rooms.get(socket.data.room); if (!room) return;
-    const p=room.players.get(socket.data.player); if (p) { p.connected=false; p.socket=null; }
+    const ids = [...room.players.keys()];
+    const thief = ids[Math.floor(Math.random() * ids.length)];
+
+    room.roles = {};
+
+    for (const x of ids) {
+      room.roles[x] = x === thief
+        ? {
+            type: "THIEF",
+            description: "You stole the North Pole's treasure. Blend in, lie convincingly, and avoid the final vote.",
+            mission: room.scenario.thiefAlibi
+          }
+        : {
+            type: "INVESTIGATOR",
+            description: "You are on Santa's investigation team. Work together to identify the thief.",
+            mission: "Pay attention to contradictions. Ask specific questions and compare everyone's stories."
+          };
+    }
+
+    room.thiefId = thief;
+
+    // Send each player their own secret role.
+    for (const p of room.players.values()) {
+      privateRole(room, p);
+    }
+
     emitRoom(room);
-    setTimeout(()=>{const r=rooms.get(socket.data.room); if(r && r.players.size && [...r.players.values()].every(x=>!x.connected)) rooms.delete(r.code);}, 1000*60*60);
+
+    reply(cb, { ok: true });
   });
+
+  // ADVANCE GAME
+  socket.on("next", (_data, cb) => {
+    const room = rooms.get(socket.data.room);
+    const pid = socket.data.player;
+
+    if (!room || room.hostId !== pid) {
+      return reply(cb, {
+        error: "Only the host can advance the game."
+      });
+    }
+
+    if (room.phase === "briefing") {
+      room.phase = "investigation";
+      room.clueIndex = 0;
+
+    } else if (
+      room.phase === "investigation" &&
+      room.clueIndex < 2
+    ) {
+      room.clueIndex++;
+
+    } else if (
+      room.phase === "investigation" &&
+      room.clueIndex === 2
+    ) {
+      room.phase = "interrogation";
+
+    } else if (room.phase === "interrogation") {
+      room.phase = "voting";
+
+    } else {
+      return reply(cb, {
+        error: "You can't advance right now."
+      });
+    }
+
+    emitRoom(room);
+
+    reply(cb, { ok: true });
+  });
+
+  // VOTE
+  socket.on("vote", ({ target }, cb) => {
+    const room = rooms.get(socket.data.room);
+    const pid = socket.data.player;
+
+    if (!room || room.phase !== "voting") {
+      return reply(cb, {
+        error: "Voting isn't open."
+      });
+    }
+
+    if (!room.players.has(target) || target === pid) {
+      return reply(cb, {
+        error: "Choose another player."
+      });
+    }
+
+    room.votes[pid] = target;
+
+    emitRoom(room);
+
+    reply(cb, { ok: true });
+  });
+
+  // REVEAL VERDICT
+  socket.on("reveal", (_data, cb) => {
+    const room = rooms.get(socket.data.room);
+    const pid = socket.data.player;
+
+    if (
+      !room ||
+      room.hostId !== pid ||
+      room.phase !== "voting"
+    ) {
+      return reply(cb, {
+        error: "Only the host can reveal the verdict."
+      });
+    }
+
+    const counts = {};
+
+    for (const target of Object.values(room.votes)) {
+      counts[target] = (counts[target] || 0) + 1;
+    }
+
+    const max = Math.max(0, ...Object.values(counts));
+
+    const winners = Object.keys(counts).filter(
+      k => counts[k] === max
+    );
+
+    room.result = {
+      thiefId: room.thiefId,
+      thiefName: room.players.get(room.thiefId)?.name || "Unknown",
+      counts,
+      caught: winners.length === 1 && winners[0] === room.thiefId,
+      tie: winners.length > 1
+    };
+
+    room.phase = "results";
+
+    emitRoom(room);
+
+    reply(cb, { ok: true });
+  });
+
+  // RESET GAME
+  socket.on("reset", (_data, cb) => {
+    const room = rooms.get(socket.data.room);
+    const pid = socket.data.player;
+
+    if (!room || room.hostId !== pid) {
+      return reply(cb, {
+        error: "Only the host can start another round."
+      });
+    }
+
+    room.phase = "lobby";
+    room.scenario = null;
+    room.roles = null;
+    room.clueIndex = -1;
+    room.votes = {};
+    room.result = null;
+    room.thiefId = null;
+
+    emitRoom(room);
+
+    reply(cb, { ok: true });
+  });
+
+  // DISCONNECT
+  socket.on("disconnect", () => {
+    const room = rooms.get(socket.data.room);
+
+    if (!room) return;
+
+    const p = room.players.get(socket.data.player);
+
+    if (p) {
+      p.connected = false;
+      p.socket = null;
+    }
+
+    emitRoom(room);
+
+    setTimeout(() => {
+      const r = rooms.get(socket.data.room);
+
+      if (
+        r &&
+        r.players.size &&
+        [...r.players.values()].every(x => !x.connected)
+      ) {
+        rooms.delete(r.code);
+      }
+    }, 1000 * 60 * 60);
+  });
+
 });
 
-const PORT=process.env.PORT || 3000;
-server.listen(PORT, ()=>console.log(`North Pole Heist running on ${PORT}`));
+// START SERVER
+const PORT = process.env.PORT || 3000;
+
+server.listen(PORT, () => {
+  console.log(`North Pole Heist running on ${PORT}`);
+});
