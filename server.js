@@ -109,7 +109,12 @@ io.on("connection", socket => {
 
   socket.on("start", cb => {
     const room=rooms.get(socket.data.room), pid=socket.data.player;
-    if (!room || room.hostId!==pid) return cb?.({error:"Only the host can start the game."});
+    if (!room || room.hostId !== pid) {
+  const error = { error: "Only the host can start the game." };
+  if (typeof cb === "function") cb(error);
+  else console.error("Start game rejected:", error, { roomExists: !!room, hostId: room?.hostId, pid });
+  return;
+}
     if (room.players.size<3) return cb?.({error:"You need at least 3 players."});
     if (room.phase!=="lobby") return cb?.({error:"The game has already started."});
     room.scenario=scenarios[Math.floor(Math.random()*scenarios.length)];
